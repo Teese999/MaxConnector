@@ -1,0 +1,18 @@
+## .NET
+bin/
+obj/
+*.user
+*.suo
+*.vs/
+.vscode/
+
+## Sessions & browser data
+sessions/
+
+## OS
+.DS_Store
+Thumbs.db
+
+## Generated images
+img/*.png
+img/*.html
