@@ -8,29 +8,27 @@ namespace MaxContact.Core.Services;
 public class MaxAuthService : IAsyncDisposable
 {
     private const string MaxWebUrl = "https://web.max.ru/";
-    private const int QrWaitTimeoutMs = 30_000;
-    private const int AuthWaitTimeoutMs = 120_000;
     private const int QrRefreshIntervalMs = 3_000;
 
     private readonly BrowserService _browserService;
     private readonly SessionStorageService _sessionStorage;
     private readonly ILogger<MaxAuthService> _logger;
-    private readonly string _imgDir;
+    private readonly MaxContactOptions _options;
 
     private readonly Dictionary<string, AuthSession> _activeSessions = new();
     private readonly Dictionary<string, IPage> _activePages = new();
 
     public MaxAuthService(
+        MaxContactOptions options,
         BrowserService browserService,
         SessionStorageService sessionStorage,
-        ILogger<MaxAuthService> logger,
-        string? imgDir = null)
+        ILogger<MaxAuthService> logger)
     {
+        _options = options;
         _browserService = browserService;
         _sessionStorage = sessionStorage;
         _logger = logger;
-        _imgDir = imgDir ?? Path.Combine(AppContext.BaseDirectory, "img");
-        Directory.CreateDirectory(_imgDir);
+        Directory.CreateDirectory(_options.ImgDir);
     }
 
     public async Task<AuthSession> StartAuthSessionAsync(string? sessionId = null)
@@ -144,6 +142,9 @@ public class MaxAuthService : IAsyncDisposable
         {
             session.CurrentQr = qrResult;
             session.Status = AuthStatus.QrReady;
+
+            if (_options.PrintQrToConsole)
+                PrintQrToConsole(qrResult);
         }
         else
         {
@@ -199,7 +200,7 @@ public class MaxAuthService : IAsyncDisposable
 
         _logger.LogInformation("Waiting for QR scan on session {SessionId}...", sessionId);
 
-        using var timeoutCts = new CancellationTokenSource(AuthWaitTimeoutMs);
+        using var timeoutCts = new CancellationTokenSource(_options.AuthWaitTimeoutMs);
         using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, timeoutCts.Token);
 
         while (!linkedCts.Token.IsCancellationRequested)
@@ -294,10 +295,10 @@ public class MaxAuthService : IAsyncDisposable
         {
             _logger.LogWarning("Could not find QR SVG with primary selectors. Saving debug info...");
 
-            await page.ScreenshotAsync(Path.Combine(_imgDir, $"debug_screenshot_{sessionId}.png"));
+            await page.ScreenshotAsync(Path.Combine(_options.ImgDir, $"debug_screenshot_{sessionId}.png"));
             var html = await page.GetContentAsync();
-            await File.WriteAllTextAsync(Path.Combine(_imgDir, $"debug_page_{sessionId}.html"), html);
-            _logger.LogInformation("Debug files saved to {Dir}", _imgDir);
+            await File.WriteAllTextAsync(Path.Combine(_options.ImgDir, $"debug_page_{sessionId}.html"), html);
+            _logger.LogInformation("Debug files saved to {Dir}", _options.ImgDir);
             return null;
         }
 
@@ -307,8 +308,8 @@ public class MaxAuthService : IAsyncDisposable
 
         // Save SVG HTML for debugging if needed
         await File.WriteAllTextAsync(
-            Path.Combine(_imgDir, $"qr_svg_{sessionId}.html"), svgHtml);
-        _logger.LogDebug("SVG HTML saved to {Dir}", _imgDir);
+            Path.Combine(_options.ImgDir, $"qr_svg_{sessionId}.html"), svgHtml);
+        _logger.LogDebug("SVG HTML saved to {Dir}", _options.ImgDir);
 
         // 2) Extract QR value — primary: WebSocket, fallback: screenshot decode
         string? qrValue = await TryExtractQrFromWebSocketAsync(page);
@@ -435,7 +436,7 @@ public class MaxAuthService : IAsyncDisposable
             if (screenshotBytes == null) return null;
 
             await File.WriteAllBytesAsync(
-                Path.Combine(_imgDir, $"qr_screenshot_{sessionId}.png"), screenshotBytes);
+                Path.Combine(_options.ImgDir, $"qr_screenshot_{sessionId}.png"), screenshotBytes);
 
             var qrValue = DecodeQrFromImage(screenshotBytes);
             if (qrValue != null)
@@ -548,7 +549,7 @@ public class MaxAuthService : IAsyncDisposable
         }
     }
 
-    public static void PrintQrToConsole(QrCodeResult qrResult)
+    public void PrintQrToConsole(QrCodeResult qrResult)
     {
         Console.WriteLine();
 
@@ -575,169 +576,12 @@ public class MaxAuthService : IAsyncDisposable
     }
 
     /// <summary>
-    /// Find a user ID by phone number.
-    /// Flow: "Начать общение" → "Найти по номеру" → enter phone → "Найти в MAX" → extract ID from URL.
-    /// </summary>
-    public async Task<FindContactResult> FindIdByPhoneAsync(string sessionId, string phone)
-    {
-        var result = new FindContactResult { Phone = phone };
-
-        if (!_activePages.TryGetValue(sessionId, out var page))
-        {
-            result.Error = "No active page for this session. Authenticate first.";
-            return result;
-        }
-
-        if (!await IsAuthenticatedAsync(page))
-        {
-            result.Error = "Session is not authenticated. Scan the QR code first.";
-            return result;
-        }
-
-        // Strip +7 / 8 prefix — the form already has +7 pre-filled
-        var phoneDigits = phone.TrimStart('+');
-        if (phoneDigits.StartsWith("7") && phoneDigits.Length == 11)
-            phoneDigits = phoneDigits[1..];
-        else if (phoneDigits.StartsWith("8") && phoneDigits.Length == 11)
-            phoneDigits = phoneDigits[1..];
-
-        try
-        {
-            // 0) Navigate back to main chat list to reset page state
-            var currentUrl = page.Url;
-            if (currentUrl != "https://web.max.ru/" && !currentUrl.EndsWith("web.max.ru"))
-            {
-                _logger.LogInformation("Navigating back to main page from {Url}...", currentUrl);
-                await page.GoToAsync(MaxWebUrl, new NavigationOptions
-                {
-                    WaitUntil = [WaitUntilNavigation.Networkidle2],
-                    Timeout = 15_000
-                });
-                await Task.Delay(1000);
-            }
-
-            // 1) Click "Начать общение"
-            var startBtn = await page.WaitForSelectorAsync(
-                "button[aria-label='Начать общение']",
-                new WaitForSelectorOptions { Timeout = 10_000 });
-            if (startBtn == null)
-            {
-                result.Error = "Button 'Начать общение' not found";
-                return result;
-            }
-
-            _logger.LogInformation("Clicking 'Начать общение'...");
-            await startBtn.ClickAsync();
-            await Task.Delay(1000);
-
-            // 2) Click "Найти по номеру"
-            var findByNumberBtn = await page.QuerySelectorAsync("button[aria-label='Найти по номеру']");
-            if (findByNumberBtn == null)
-            {
-                result.Error = "Button 'Найти по номеру' not found in menu";
-                return result;
-            }
-
-            _logger.LogInformation("Clicking 'Найти по номеру'...");
-            await findByNumberBtn.ClickAsync();
-            await Task.Delay(1000);
-
-            // 3) Type phone number into the input field
-            var phoneInput = await page.QuerySelectorAsync("form#findContact input.field");
-            if (phoneInput == null)
-            {
-                result.Error = "Phone input field not found";
-                return result;
-            }
-
-            _logger.LogInformation("Typing phone: {Phone}", phoneDigits);
-            await phoneInput.TypeAsync(phoneDigits, new PuppeteerSharp.Input.TypeOptions { Delay = 50 });
-            await Task.Delay(500);
-
-            // 4) Click "Найти в MAX"
-            var searchBtn = await page.EvaluateFunctionHandleAsync(@"() => {
-                const spans = document.querySelectorAll('span.text');
-                for (const s of spans) {
-                    if (s.textContent.trim() === 'Найти в MAX') {
-                        return s.closest('button') || s.parentElement;
-                    }
-                }
-                return null;
-            }") as IElementHandle;
-
-            if (searchBtn == null)
-            {
-                result.Error = "Button 'Найти в MAX' not found";
-                return result;
-            }
-
-            _logger.LogInformation("Clicking 'Найти в MAX'...");
-
-            // Remember current URL before click
-            var urlBefore = page.Url;
-
-            await searchBtn.ClickAsync();
-
-            // 5) Wait for navigation or "not found" state
-            //    Success: URL changes to https://web.max.ru/{userId}
-            //    Failure: stays on same page or shows error
-            var foundUserId = false;
-            for (int i = 0; i < 20; i++) // up to 10 seconds
-            {
-                await Task.Delay(500);
-                var nowUrl = page.Url;
-
-                if (nowUrl != urlBefore && nowUrl != "https://web.max.ru/")
-                {
-                    // URL changed — extract user ID from path
-                    var uri = new Uri(nowUrl);
-                    var pathSegment = uri.AbsolutePath.TrimStart('/');
-
-                    if (!string.IsNullOrEmpty(pathSegment) && pathSegment != "not-found")
-                    {
-                        result.UserId = pathSegment;
-                        _logger.LogInformation("Found user ID: {UserId} for phone {Phone}", pathSegment, phone);
-                        foundUserId = true;
-                        break;
-                    }
-                }
-
-                // Check if "not found" message appeared on page
-                var notFound = await page.EvaluateFunctionAsync<bool>(@"() => {
-                    const body = document.body.innerText || '';
-                    return body.includes('не найден') || body.includes('not found')
-                        || body.includes('Пользователь не найден');
-                }");
-
-                if (notFound)
-                {
-                    _logger.LogInformation("User not found for phone {Phone}", phone);
-                    break;
-                }
-            }
-
-            if (!foundUserId)
-            {
-                result.Error = "User not found";
-                await page.ScreenshotAsync(Path.Combine(_imgDir, "find_not_found.png"));
-            }
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "FindIdByPhone failed for {Phone}", phone);
-            result.Error = ex.Message;
-        }
-
-        return result;
-    }
-
-    /// <summary>
     /// Find user ID by phone via WebSocket (opcode 46).
     /// Sends: {"ver":11,"cmd":0,"seq":N,"opcode":46,"payload":{"phone":"+7XXXXXXXXXX"}}
     /// Receives: {"ver":11,"cmd":1,"seq":N,"opcode":46,"payload":{"contact":{"id":...}}}
     /// Uses QueryObjectsAsync to find live WebSocket instances in the JS heap.
     /// </summary>
-    public async Task<FindContactResult> FindIdByPhoneWsAsync(string sessionId, string phone)
+    public async Task<FindContactResult> FindIdByPhoneAsync(string sessionId, string phone)
     {
         var result = new FindContactResult { Phone = phone };
 

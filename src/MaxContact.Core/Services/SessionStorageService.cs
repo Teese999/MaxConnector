@@ -11,10 +11,10 @@ public class SessionStorageService
     private readonly string _sessionsDir;
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
 
-    public SessionStorageService(ILogger<SessionStorageService> logger, string? sessionsDir = null)
+    public SessionStorageService(MaxContactOptions options, ILogger<SessionStorageService> logger)
     {
         _logger = logger;
-        _sessionsDir = sessionsDir ?? Path.Combine(AppContext.BaseDirectory, "sessions");
+        _sessionsDir = options.SessionsDir;
         Directory.CreateDirectory(_sessionsDir);
     }
 

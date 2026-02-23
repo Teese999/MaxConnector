@@ -7,16 +7,18 @@ builder.Services.AddControllers();
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen();
 
-var sessionsDir = Path.Combine(AppContext.BaseDirectory, "sessions");
-
 // Find repo root by walking up from CWD looking for MaxContactParser.sln
 var repoRoot = Directory.GetCurrentDirectory();
 while (repoRoot != null && !File.Exists(Path.Combine(repoRoot, "MaxContactParser.sln")))
     repoRoot = Path.GetDirectoryName(repoRoot);
 repoRoot ??= Directory.GetCurrentDirectory();
 
-var imgDir = Path.Combine(repoRoot, "img");
-builder.Services.AddMaxContact(sessionsDir, imgDir);
+builder.Services.AddMaxContact(options =>
+{
+    options.SessionsDir = Path.Combine(AppContext.BaseDirectory, "sessions");
+    options.ImgDir = Path.Combine(repoRoot, "img");
+    options.PrintQrToConsole = true;
+});
 
 var app = builder.Build();
 
@@ -33,7 +35,8 @@ app.MapControllers();
 
 // On startup, print info
 var logger = app.Services.GetRequiredService<ILogger<Program>>();
-logger.LogInformation("MaxContact API started. Sessions dir: {Dir}", sessionsDir);
+var maxOptions = app.Services.GetRequiredService<MaxContactOptions>();
+logger.LogInformation("MaxContact API started. Sessions dir: {Dir}", maxOptions.SessionsDir);
 logger.LogInformation("POST /api/auth/start - Start QR auth");
 logger.LogInformation("GET  /api/auth/qr/{{sessionId}} - Get QR code");
 logger.LogInformation("GET  /api/auth/status/{{sessionId}} - Check auth status");

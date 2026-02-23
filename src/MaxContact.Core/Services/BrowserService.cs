@@ -6,14 +6,13 @@ namespace MaxContact.Core.Services;
 public class BrowserService : IAsyncDisposable
 {
     private readonly ILogger<BrowserService> _logger;
+    private readonly MaxContactOptions _options;
     private IBrowser? _browser;
-    private readonly string _sessionsBaseDir;
 
-    public BrowserService(ILogger<BrowserService> logger, string? sessionsBaseDir = null)
+    public BrowserService(MaxContactOptions options, ILogger<BrowserService> logger)
     {
+        _options = options;
         _logger = logger;
-        _sessionsBaseDir = sessionsBaseDir
-            ?? Path.Combine(AppContext.BaseDirectory, "sessions");
     }
 
     public async Task<IBrowser> GetBrowserAsync(string? userDataDir = null)
@@ -25,14 +24,14 @@ public class BrowserService : IAsyncDisposable
         var browserFetcher = new BrowserFetcher();
         await browserFetcher.DownloadAsync();
 
-        var dataDir = userDataDir ?? Path.Combine(_sessionsBaseDir, "default");
+        var dataDir = userDataDir ?? Path.Combine(_options.SessionsDir, "default");
         Directory.CreateDirectory(dataDir);
 
         _logger.LogInformation("Launching browser with user data dir: {Dir}", dataDir);
 
         _browser = await Puppeteer.LaunchAsync(new LaunchOptions
         {
-            Headless = true,
+            Headless = _options.Headless,
             UserDataDir = dataDir,
             Args = new[]
             {
@@ -66,7 +65,7 @@ public class BrowserService : IAsyncDisposable
 
     public string GetUserDataDir(string sessionId)
     {
-        return Path.Combine(_sessionsBaseDir, sessionId);
+        return Path.Combine(_options.SessionsDir, sessionId);
     }
 
     public bool HasSessionData(string sessionId)

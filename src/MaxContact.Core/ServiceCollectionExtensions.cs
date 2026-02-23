@@ -6,24 +6,15 @@ namespace MaxContact.Core;
 public static class ServiceCollectionExtensions
 {
     public static IServiceCollection AddMaxContact(
-        this IServiceCollection services, string? sessionsDir = null, string? imgDir = null)
+        this IServiceCollection services, Action<MaxContactOptions>? configure = null)
     {
-        services.AddSingleton(sp =>
-            new BrowserService(
-                sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<BrowserService>>(),
-                sessionsDir));
+        var options = new MaxContactOptions();
+        configure?.Invoke(options);
 
-        services.AddSingleton(sp =>
-            new SessionStorageService(
-                sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<SessionStorageService>>(),
-                sessionsDir));
-
-        services.AddSingleton(sp =>
-            new MaxAuthService(
-                sp.GetRequiredService<BrowserService>(),
-                sp.GetRequiredService<SessionStorageService>(),
-                sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<MaxAuthService>>(),
-                imgDir));
+        services.AddSingleton(options);
+        services.AddSingleton<BrowserService>();
+        services.AddSingleton<SessionStorageService>();
+        services.AddSingleton<MaxAuthService>();
 
         return services;
     }

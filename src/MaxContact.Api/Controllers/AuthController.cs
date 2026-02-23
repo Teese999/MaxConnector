@@ -27,12 +27,6 @@ public class AuthController : ControllerBase
 
         var session = await _authService.StartAuthSessionAsync(sessionId);
 
-        // Print QR to console as well
-        if (session.CurrentQr != null)
-        {
-            MaxAuthService.PrintQrToConsole(session.CurrentQr);
-        }
-
         return Ok(new AuthStartResponse
         {
             SessionId = session.SessionId,
@@ -95,7 +89,7 @@ public class AuthController : ControllerBase
     }
 
     /// <summary>
-    /// Find a user ID by phone number. Requires an authenticated session.
+    /// Find a user ID by phone number via WebSocket. Requires an authenticated session.
     /// </summary>
     [HttpPost("findIdByPhone/{sessionId}")]
     public async Task<IActionResult> FindIdByPhone(string sessionId, [FromBody] FindByPhoneRequest request)
@@ -103,22 +97,6 @@ public class AuthController : ControllerBase
         _logger.LogInformation("FindIdByPhone: session={SessionId}, phone={Phone}", sessionId, request.Phone);
 
         var result = await _authService.FindIdByPhoneAsync(sessionId, request.Phone);
-
-        if (!result.Found)
-            return NotFound(new { error = result.Error ?? "User not found", phone = result.Phone });
-
-        return Ok(new { userId = result.UserId, phone = result.Phone });
-    }
-
-    /// <summary>
-    /// Find a user ID by phone via WebSocket (opcode 46). Faster than UI-based search.
-    /// </summary>
-    [HttpPost("findIdByPhoneWs/{sessionId}")]
-    public async Task<IActionResult> FindIdByPhoneWs(string sessionId, [FromBody] FindByPhoneRequest request)
-    {
-        _logger.LogInformation("FindIdByPhoneWs: session={SessionId}, phone={Phone}", sessionId, request.Phone);
-
-        var result = await _authService.FindIdByPhoneWsAsync(sessionId, request.Phone);
 
         if (!result.Found)
             return NotFound(new { error = result.Error ?? "User not found", phone = result.Phone });
