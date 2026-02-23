@@ -93,6 +93,43 @@ public class AuthController : ControllerBase
             AuthenticatedAt = session?.AuthenticatedAt
         });
     }
+
+    /// <summary>
+    /// Find a user ID by phone number. Requires an authenticated session.
+    /// </summary>
+    [HttpPost("findIdByPhone/{sessionId}")]
+    public async Task<IActionResult> FindIdByPhone(string sessionId, [FromBody] FindByPhoneRequest request)
+    {
+        _logger.LogInformation("FindIdByPhone: session={SessionId}, phone={Phone}", sessionId, request.Phone);
+
+        var result = await _authService.FindIdByPhoneAsync(sessionId, request.Phone);
+
+        if (!result.Found)
+            return NotFound(new { error = result.Error ?? "User not found", phone = result.Phone });
+
+        return Ok(new { userId = result.UserId, phone = result.Phone });
+    }
+
+    /// <summary>
+    /// Find a user ID by phone via WebSocket (opcode 46). Faster than UI-based search.
+    /// </summary>
+    [HttpPost("findIdByPhoneWs/{sessionId}")]
+    public async Task<IActionResult> FindIdByPhoneWs(string sessionId, [FromBody] FindByPhoneRequest request)
+    {
+        _logger.LogInformation("FindIdByPhoneWs: session={SessionId}, phone={Phone}", sessionId, request.Phone);
+
+        var result = await _authService.FindIdByPhoneWsAsync(sessionId, request.Phone);
+
+        if (!result.Found)
+            return NotFound(new { error = result.Error ?? "User not found", phone = result.Phone });
+
+        return Ok(new { userId = result.UserId, phone = result.Phone });
+    }
+}
+
+public class FindByPhoneRequest
+{
+    public string Phone { get; set; } = string.Empty;
 }
 
 public class AuthStartResponse

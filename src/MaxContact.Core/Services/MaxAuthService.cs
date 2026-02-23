@@ -61,22 +61,32 @@ public class MaxAuthService : IAsyncDisposable
         var page = await _browserService.NewPageAsync(session.UserDataDir);
         _activePages[session.SessionId] = page;
 
-        // Inject WebSocket + fetch/XHR interceptor to capture QR data
+        // Inject WebSocket interceptor: capture messages, store WS ref for sending
         await page.EvaluateFunctionOnNewDocumentAsync(@"() => {
             window.__capturedQrData = null;
             window.__capturedWsMessages = [];
+            window.__ws = null;
+            window.__wsSeq = 1000;
+            window.__wsResponses = {};  // keyed by seq number
 
-            // Intercept WebSocket messages — QR link arrives via WS with opcode 288
             const OrigWs = window.WebSocket;
             window.WebSocket = function(url, protocols) {
                 const ws = protocols ? new OrigWs(url, protocols) : new OrigWs(url);
+                window.__ws = ws;
+
                 ws.addEventListener('message', function(event) {
                     try {
                         const data = typeof event.data === 'string' ? event.data : null;
                         if (!data) return;
                         const msg = JSON.parse(data);
                         window.__capturedWsMessages.push(msg);
-                        // Look for QR payload (opcode 288 or payload with qrLink/trackId)
+
+                        // Store response by seq for request/response matching
+                        if (msg.seq) {
+                            window.__wsResponses[msg.seq] = msg;
+                        }
+
+                        // QR payload capture (opcode 288)
                         const p = msg.payload || msg;
                         if (p.qrLink) {
                             window.__capturedQrData = {
@@ -95,6 +105,16 @@ public class MaxAuthService : IAsyncDisposable
             window.WebSocket.OPEN = OrigWs.OPEN;
             window.WebSocket.CLOSING = OrigWs.CLOSING;
             window.WebSocket.CLOSED = OrigWs.CLOSED;
+
+            // Helper: send WS message and return seq for tracking the response
+            window.__wsSend = function(opcode, payload) {
+                const seq = ++window.__wsSeq;
+                const msg = { ver: 11, cmd: 0, seq: seq, opcode: opcode, payload: payload };
+                if (window.__ws && window.__ws.readyState === 1) {
+                    window.__ws.send(JSON.stringify(msg));
+                }
+                return seq;
+            };
         }");
 
         _logger.LogInformation("Navigating to {Url}", MaxWebUrl);
@@ -552,6 +572,296 @@ public class MaxAuthService : IAsyncDisposable
         Console.WriteLine();
         Console.WriteLine("Scan this QR code with your phone to log in.");
         Console.WriteLine($"Session: {qrResult.SessionId}");
+    }
+
+    /// <summary>
+    /// Find a user ID by phone number.
+    /// Flow: "Начать общение" → "Найти по номеру" → enter phone → "Найти в MAX" → extract ID from URL.
+    /// </summary>
+    public async Task<FindContactResult> FindIdByPhoneAsync(string sessionId, string phone)
+    {
+        var result = new FindContactResult { Phone = phone };
+
+        if (!_activePages.TryGetValue(sessionId, out var page))
+        {
+            result.Error = "No active page for this session. Authenticate first.";
+            return result;
+        }
+
+        if (!await IsAuthenticatedAsync(page))
+        {
+            result.Error = "Session is not authenticated. Scan the QR code first.";
+            return result;
+        }
+
+        // Strip +7 / 8 prefix — the form already has +7 pre-filled
+        var phoneDigits = phone.TrimStart('+');
+        if (phoneDigits.StartsWith("7") && phoneDigits.Length == 11)
+            phoneDigits = phoneDigits[1..];
+        else if (phoneDigits.StartsWith("8") && phoneDigits.Length == 11)
+            phoneDigits = phoneDigits[1..];
+
+        try
+        {
+            // 0) Navigate back to main chat list to reset page state
+            var currentUrl = page.Url;
+            if (currentUrl != "https://web.max.ru/" && !currentUrl.EndsWith("web.max.ru"))
+            {
+                _logger.LogInformation("Navigating back to main page from {Url}...", currentUrl);
+                await page.GoToAsync(MaxWebUrl, new NavigationOptions
+                {
+                    WaitUntil = [WaitUntilNavigation.Networkidle2],
+                    Timeout = 15_000
+                });
+                await Task.Delay(1000);
+            }
+
+            // 1) Click "Начать общение"
+            var startBtn = await page.WaitForSelectorAsync(
+                "button[aria-label='Начать общение']",
+                new WaitForSelectorOptions { Timeout = 10_000 });
+            if (startBtn == null)
+            {
+                result.Error = "Button 'Начать общение' not found";
+                return result;
+            }
+
+            _logger.LogInformation("Clicking 'Начать общение'...");
+            await startBtn.ClickAsync();
+            await Task.Delay(1000);
+
+            // 2) Click "Найти по номеру"
+            var findByNumberBtn = await page.QuerySelectorAsync("button[aria-label='Найти по номеру']");
+            if (findByNumberBtn == null)
+            {
+                result.Error = "Button 'Найти по номеру' not found in menu";
+                return result;
+            }
+
+            _logger.LogInformation("Clicking 'Найти по номеру'...");
+            await findByNumberBtn.ClickAsync();
+            await Task.Delay(1000);
+
+            // 3) Type phone number into the input field
+            var phoneInput = await page.QuerySelectorAsync("form#findContact input.field");
+            if (phoneInput == null)
+            {
+                result.Error = "Phone input field not found";
+                return result;
+            }
+
+            _logger.LogInformation("Typing phone: {Phone}", phoneDigits);
+            await phoneInput.TypeAsync(phoneDigits, new PuppeteerSharp.Input.TypeOptions { Delay = 50 });
+            await Task.Delay(500);
+
+            // 4) Click "Найти в MAX"
+            var searchBtn = await page.EvaluateFunctionHandleAsync(@"() => {
+                const spans = document.querySelectorAll('span.text');
+                for (const s of spans) {
+                    if (s.textContent.trim() === 'Найти в MAX') {
+                        return s.closest('button') || s.parentElement;
+                    }
+                }
+                return null;
+            }") as IElementHandle;
+
+            if (searchBtn == null)
+            {
+                result.Error = "Button 'Найти в MAX' not found";
+                return result;
+            }
+
+            _logger.LogInformation("Clicking 'Найти в MAX'...");
+
+            // Remember current URL before click
+            var urlBefore = page.Url;
+
+            await searchBtn.ClickAsync();
+
+            // 5) Wait for navigation or "not found" state
+            //    Success: URL changes to https://web.max.ru/{userId}
+            //    Failure: stays on same page or shows error
+            var foundUserId = false;
+            for (int i = 0; i < 20; i++) // up to 10 seconds
+            {
+                await Task.Delay(500);
+                var nowUrl = page.Url;
+
+                if (nowUrl != urlBefore && nowUrl != "https://web.max.ru/")
+                {
+                    // URL changed — extract user ID from path
+                    var uri = new Uri(nowUrl);
+                    var pathSegment = uri.AbsolutePath.TrimStart('/');
+
+                    if (!string.IsNullOrEmpty(pathSegment) && pathSegment != "not-found")
+                    {
+                        result.UserId = pathSegment;
+                        _logger.LogInformation("Found user ID: {UserId} for phone {Phone}", pathSegment, phone);
+                        foundUserId = true;
+                        break;
+                    }
+                }
+
+                // Check if "not found" message appeared on page
+                var notFound = await page.EvaluateFunctionAsync<bool>(@"() => {
+                    const body = document.body.innerText || '';
+                    return body.includes('не найден') || body.includes('not found')
+                        || body.includes('Пользователь не найден');
+                }");
+
+                if (notFound)
+                {
+                    _logger.LogInformation("User not found for phone {Phone}", phone);
+                    break;
+                }
+            }
+
+            if (!foundUserId)
+            {
+                result.Error = "User not found";
+                await page.ScreenshotAsync(Path.Combine(_imgDir, "find_not_found.png"));
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "FindIdByPhone failed for {Phone}", phone);
+            result.Error = ex.Message;
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// Find user ID by phone via WebSocket (opcode 46).
+    /// Sends: {"ver":11,"cmd":0,"seq":N,"opcode":46,"payload":{"phone":"+7XXXXXXXXXX"}}
+    /// Receives: {"ver":11,"cmd":1,"seq":N,"opcode":46,"payload":{"contact":{"id":...}}}
+    /// Uses QueryObjectsAsync to find live WebSocket instances in the JS heap.
+    /// </summary>
+    public async Task<FindContactResult> FindIdByPhoneWsAsync(string sessionId, string phone)
+    {
+        var result = new FindContactResult { Phone = phone };
+
+        if (!_activePages.TryGetValue(sessionId, out var page))
+        {
+            result.Error = "No active page for this session. Authenticate first.";
+            return result;
+        }
+
+        // Normalize phone to +7XXXXXXXXXX format
+        var normalized = phone.TrimStart('+');
+        if (normalized.StartsWith("8") && normalized.Length == 11)
+            normalized = "7" + normalized[1..];
+        if (!normalized.StartsWith("7"))
+            normalized = "7" + normalized;
+        normalized = "+" + normalized;
+
+        try
+        {
+            // Step 1: Find the live WebSocket connection
+            // Fast path: check window.__ws from our constructor wrapper
+            var wsReady = await page.EvaluateFunctionAsync<bool>(@"() => {
+                return !!(window.__ws && window.__ws.readyState === 1);
+            }");
+
+            if (!wsReady)
+            {
+                _logger.LogInformation("window.__ws not available, searching JS heap via QueryObjects...");
+
+                // Search the entire JS heap for WebSocket instances
+                var wsPrototype = await page.EvaluateFunctionHandleAsync("() => WebSocket.prototype");
+                var wsInstances = await page.QueryObjectsAsync(wsPrototype);
+
+                wsReady = await page.EvaluateFunctionAsync<bool>(@"(instances) => {
+                    for (const ws of instances) {
+                        if (ws.readyState === 1) {
+                            window.__ws = ws;
+                            console.log('[MaxParser] Found WS via QueryObjects:', ws.url);
+                            return true;
+                        }
+                    }
+                    console.log('[MaxParser] No open WS found. Count:', instances.length,
+                        'States:', instances.map(w => w.readyState));
+                    return false;
+                }", wsInstances);
+
+                await wsPrototype.DisposeAsync();
+                await wsInstances.DisposeAsync();
+
+                if (wsReady)
+                    _logger.LogInformation("Found open WebSocket via QueryObjects heap scan");
+            }
+
+            if (!wsReady)
+            {
+                result.Error = "No open WebSocket connection found";
+                return result;
+            }
+
+            // Step 2: Hook response listener + send opcode 46 in one atomic call
+            var seq = await page.EvaluateFunctionAsync<int>(@"(phone) => {
+                if (!window.__wsResponses) window.__wsResponses = {};
+                if (!window.__wsSeq) window.__wsSeq = 1000;
+
+                // Hook response listener if not already hooked
+                if (window.__ws && !window.__ws.__responseHooked) {
+                    window.__ws.__responseHooked = true;
+                    window.__ws.addEventListener('message', function(e) {
+                        try {
+                            const msg = JSON.parse(e.data);
+                            if (msg.seq) window.__wsResponses[msg.seq] = msg;
+                        } catch(err) {}
+                    });
+                }
+
+                const seq = ++window.__wsSeq;
+                const msg = JSON.stringify({ ver: 11, cmd: 0, seq: seq, opcode: 46, payload: { phone: phone } });
+                window.__ws.send(msg);
+                return seq;
+            }", normalized);
+
+            _logger.LogInformation("Sent WS opcode 46 for phone {Phone}, seq={Seq}", normalized, seq);
+
+            // Step 3: Poll for response (up to 10 seconds)
+            for (int i = 0; i < 20; i++)
+            {
+                await Task.Delay(500);
+
+                var contactId = await page.EvaluateFunctionAsync<string?>(@"(seq) => {
+                    const resp = window.__wsResponses[seq];
+                    if (!resp) return null;
+                    delete window.__wsResponses[seq];
+                    const contact = resp.payload?.contact;
+                    if (contact && contact.id) return contact.id.toString();
+                    return '';  // response received but no contact
+                }", seq);
+
+                if (contactId != null)
+                {
+                    if (contactId != "")
+                    {
+                        result.UserId = contactId;
+                        _logger.LogInformation("Found user ID via WS: {UserId} for phone {Phone}",
+                            contactId, phone);
+                    }
+                    else
+                    {
+                        result.Error = "User not found";
+                        _logger.LogInformation("WS response has no contact for phone {Phone}", phone);
+                    }
+                    return result;
+                }
+            }
+
+            result.Error = "Timeout waiting for WS response";
+            _logger.LogWarning("WS response timeout for phone {Phone}, seq={Seq}", phone, seq);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "FindIdByPhoneWs failed for {Phone}", phone);
+            result.Error = ex.Message;
+        }
+
+        return result;
     }
 
     public async ValueTask DisposeAsync()
