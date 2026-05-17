@@ -94,12 +94,22 @@ public class AuthController : ControllerBase
     [HttpPost("findIdByPhone/{sessionId}")]
     public async Task<IActionResult> FindIdByPhone(string sessionId, [FromBody] FindByPhoneRequest request)
     {
-        _logger.LogInformation("FindIdByPhone: session={SessionId}, phone={Phone}", sessionId, request.Phone);
+        _logger.LogInformation("FindIdByPhone: session={SessionId}, phone={Phone}, hasText={HasText}",
+            sessionId, request.Phone, !string.IsNullOrWhiteSpace(request.Text));
 
-        var result = await _authService.FindIdByPhoneAsync(sessionId, request.Phone);
+        var result = await _authService.FindIdByPhoneAsync(sessionId, request.Phone, request.Text);
 
         if (!result.Found)
             return NotFound(new { error = result.Error ?? "User not found", phone = result.Phone });
+
+        if (result.MessageSent.HasValue)
+            return Ok(new
+            {
+                userId = result.UserId,
+                phone = result.Phone,
+                messageSent = result.MessageSent.Value,
+                messageError = result.MessageError
+            });
 
         return Ok(new { userId = result.UserId, phone = result.Phone });
     }
@@ -108,6 +118,7 @@ public class AuthController : ControllerBase
 public class FindByPhoneRequest
 {
     public string Phone { get; set; } = string.Empty;
+    public string? Text { get; set; }
 }
 
 public class AuthStartResponse
