@@ -581,7 +581,7 @@ public class MaxAuthService : IAsyncDisposable
     /// Receives: {"ver":11,"cmd":1,"seq":N,"opcode":46,"payload":{"contact":{"id":...}}}
     /// Uses QueryObjectsAsync to find live WebSocket instances in the JS heap.
     /// </summary>
-    public async Task<FindContactResult> FindIdByPhoneAsync(string sessionId, string phone)
+    public async Task<FindContactResult> FindIdByPhoneAsync(string sessionId, string phone, string? text = null)
     {
         var result = new FindContactResult { Phone = phone };
 
@@ -686,6 +686,9 @@ public class MaxAuthService : IAsyncDisposable
                         result.UserId = contactId;
                         _logger.LogInformation("Found user ID via WS: {UserId} for phone {Phone}",
                             contactId, phone);
+
+                        if (!string.IsNullOrWhiteSpace(text))
+                            await SendMessageToContactAsync(page, contactId, text!, result);
                     }
                     else
                     {
@@ -706,6 +709,105 @@ public class MaxAuthService : IAsyncDisposable
         }
 
         return result;
+    }
+
+    /// <summary>
+    /// Открывает чат контакта на web.max.ru и отправляет текстовое сообщение
+    /// через DOM-автоматизацию. Записывает итог в result.MessageSent / result.MessageError.
+    /// </summary>
+    private async Task SendMessageToContactAsync(IPage page, string userId, string text, FindContactResult result)
+    {
+        // Кандидаты-селекторы поля ввода сообщения. web.max.ru — SvelteKit SPA;
+        // рабочий селектор уточняется при ручной проверке (см. Task 4 плана).
+        string[] inputSelectors =
+        {
+            "div[contenteditable='true']",
+            "[role='textbox']",
+            "textarea"
+        };
+
+        try
+        {
+            _logger.LogInformation("Sending message to user {UserId}", userId);
+
+            // Шаг 1: переход на страницу чата контакта (полная навигация).
+            await page.GoToAsync($"https://web.max.ru/{userId}", new NavigationOptions
+            {
+                WaitUntil = new[] { WaitUntilNavigation.Networkidle2 },
+                Timeout = 60_000
+            });
+
+            // Шаг 2: ждём появление поля ввода (гидрация SvelteKit медленная).
+            IElementHandle? input = null;
+            string? matchedSelector = null;
+            foreach (var selector in inputSelectors)
+            {
+                try
+                {
+                    input = await page.WaitForSelectorAsync(selector,
+                        new WaitForSelectorOptions { Timeout = 20_000, Visible = true });
+                    if (input != null)
+                    {
+                        matchedSelector = selector;
+                        _logger.LogInformation("Message input found via selector: {Selector}", selector);
+                        break;
+                    }
+                }
+                catch (WaitTaskTimeoutException)
+                {
+                    // Пробуем следующий селектор-кандидат.
+                }
+            }
+
+            if (input == null || matchedSelector == null)
+            {
+                result.MessageSent = false;
+                result.MessageError = "Message input not found";
+                await page.ScreenshotAsync(Path.Combine(_options.ImgDir, $"send_fail_{userId}.png"));
+                _logger.LogWarning("Message input not found for user {UserId}", userId);
+                return;
+            }
+
+            // Шаг 3: фокус на поле и ввод текста.
+            await input.ClickAsync();
+            await input.TypeAsync(text);
+
+            // Шаг 4: отправка сообщения.
+            await page.Keyboard.PressAsync("Enter");
+
+            // Шаг 5: верификация — после отправки поле ввода очищается.
+            for (int i = 0; i < 20; i++)
+            {
+                await Task.Delay(500);
+
+                var inputEmpty = await page.EvaluateFunctionAsync<bool>(@"(sel) => {
+                    const el = document.querySelector(sel);
+                    if (!el) return false;
+                    const val = el.value !== undefined && el.value !== null ? el.value : el.textContent;
+                    return !val || val.trim() === '';
+                }", matchedSelector);
+
+                if (inputEmpty)
+                {
+                    result.MessageSent = true;
+                    _logger.LogInformation("Message sent to user {UserId}", userId);
+                    return;
+                }
+            }
+
+            result.MessageSent = false;
+            result.MessageError = "Timeout waiting for message to send";
+            await page.ScreenshotAsync(Path.Combine(_options.ImgDir, $"send_fail_{userId}.png"));
+            _logger.LogWarning("Message send not confirmed for user {UserId}", userId);
+        }
+        catch (Exception ex)
+        {
+            result.MessageSent = false;
+            result.MessageError = ex.Message;
+            _logger.LogWarning(ex, "SendMessageToContact failed for user {UserId}", userId);
+            try { await page.ScreenshotAsync(Path.Combine(_options.ImgDir, $"send_fail_{userId}.png")); }
+            catch { }
+        }
     }
 
     public async ValueTask DisposeAsync()
