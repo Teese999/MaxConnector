@@ -688,7 +688,7 @@ public class MaxAuthService : IAsyncDisposable
                             contactId, phone);
 
                         if (!string.IsNullOrWhiteSpace(text))
-                            await SendMessageToContactAsync(page, contactId, text!, result);
+                            await SendMessageToContactAsync(page, normalized, text!, result);
                     }
                     else
                     {
@@ -711,102 +711,155 @@ public class MaxAuthService : IAsyncDisposable
         return result;
     }
 
-    /// <summary>
-    /// Открывает чат контакта на web.max.ru и отправляет текстовое сообщение
-    /// через DOM-автоматизацию. Записывает итог в result.MessageSent / result.MessageError.
-    /// </summary>
-    private async Task SendMessageToContactAsync(IPage page, string userId, string text, FindContactResult result)
-    {
-        // Кандидаты-селекторы поля ввода сообщения. web.max.ru — SvelteKit SPA;
-        // рабочий селектор уточняется при ручной проверке (см. Task 4 плана).
-        string[] inputSelectors =
-        {
-            "div[contenteditable='true']",
-            "[role='textbox']",
-            "textarea"
-        };
+    // Поле ввода сообщения web.max.ru — Lexical-редактор. Стабильные атрибуты
+    // (без хешированных Svelte-классов): data-lexical-editor + aria-placeholder.
+    private const string MessageEditorSelector =
+        "[data-lexical-editor=\"true\"][aria-placeholder=\"Сообщение\"]";
 
+    /// <summary>
+    /// Открывает чат с контактом по номеру телефона через UI web.max.ru
+    /// (поле «Найти» → кнопка «Найти по номеру») и отправляет текстовое сообщение.
+    /// Записывает итог в result.MessageSent / result.MessageError.
+    /// </summary>
+    private async Task SendMessageToContactAsync(IPage page, string phone, string text, FindContactResult result)
+    {
         try
         {
-            _logger.LogInformation("Sending message to user {UserId}", userId);
+            _logger.LogInformation("Opening chat to send message, phone {Phone}", phone);
 
-            // Шаг 1: переход на страницу чата контакта (полная навигация).
-            await page.GoToAsync($"https://web.max.ru/{userId}", new NavigationOptions
+            // Шаг 1: открыть приложение на корне (список чатов).
+            await page.GoToAsync("https://web.max.ru/", new NavigationOptions
             {
-                WaitUntil = new[] { WaitUntilNavigation.Networkidle2 },
+                WaitUntil = new[] { WaitUntilNavigation.DOMContentLoaded },
                 Timeout = 60_000
             });
 
-            // Шаг 2: ждём появление поля ввода (гидрация SvelteKit медленная).
-            IElementHandle? input = null;
-            string? matchedSelector = null;
-            foreach (var selector in inputSelectors)
+            // Шаг 2: дождаться поля поиска «Найти» (гидрация SvelteKit медленная).
+            var searchInput = await WaitForElementAsync(page, @"() => {
+                return [...document.querySelectorAll('input, [contenteditable]')].find(el => {
+                    const label = el.getAttribute('placeholder') || el.getAttribute('aria-label') || '';
+                    return label.includes('Найти');
+                });
+            }", 30_000);
+            if (searchInput == null)
             {
-                try
-                {
-                    input = await page.WaitForSelectorAsync(selector,
-                        new WaitForSelectorOptions { Timeout = 20_000, Visible = true });
-                    if (input != null)
-                    {
-                        matchedSelector = selector;
-                        _logger.LogInformation("Message input found via selector: {Selector}", selector);
-                        break;
-                    }
-                }
-                catch (WaitTaskTimeoutException)
-                {
-                    // Пробуем следующий селектор-кандидат.
-                }
-            }
-
-            if (input == null || matchedSelector == null)
-            {
-                result.MessageSent = false;
-                result.MessageError = "Message input not found";
-                await page.ScreenshotAsync(Path.Combine(_options.ImgDir, $"send_fail_{userId}.png"));
-                _logger.LogWarning("Message input not found for user {UserId}", userId);
+                await FailSendAsync(page, result, "Search input not found", phone);
                 return;
             }
 
-            // Шаг 3: фокус на поле и ввод текста.
-            await input.ClickAsync();
-            await input.TypeAsync(text);
+            // Шаг 3: ввести номер телефона в поиск.
+            await searchInput.ClickAsync();
+            await searchInput.TypeAsync(phone);
 
-            // Шаг 4: отправка сообщения.
-            await page.Keyboard.PressAsync("Enter");
+            // Шаг 4: дождаться и нажать кнопку «Найти по номеру».
+            var findByNumber = await WaitForElementAsync(page, @"() => {
+                return [...document.querySelectorAll('button')].find(
+                    b => b.textContent && b.textContent.includes('Найти по номеру'));
+            }", 15_000);
+            if (findByNumber == null)
+            {
+                await FailSendAsync(page, result, "'Найти по номеру' button not found", phone);
+                return;
+            }
+            await findByNumber.ClickAsync();
 
-            // Шаг 5: верификация — после отправки поле ввода очищается.
+            // Шаг 5: дождаться открытия чата — появляется поле ввода сообщения.
+            var editor = await WaitForElementAsync(page,
+                $"() => document.querySelector('{MessageEditorSelector}')", 30_000);
+            if (editor == null)
+            {
+                await FailSendAsync(page, result, "Message input not found", phone);
+                return;
+            }
+
+            // Шаг 6: ввести текст сообщения.
+            await editor.ClickAsync();
+            await editor.TypeAsync(text);
+
+            // Защита от ложного успеха: убедиться, что текст реально попал в редактор.
+            await Task.Delay(300);
+            var textEntered = await page.EvaluateFunctionAsync<bool>(
+                $"() => {{ const el = document.querySelector('{MessageEditorSelector}'); " +
+                "return el != null && el.textContent.trim().length > 0; }");
+            if (!textEntered)
+            {
+                await FailSendAsync(page, result, "Failed to type message text", phone);
+                return;
+            }
+
+            // Шаг 7: нажать кнопку отправки.
+            var sendButton = await WaitForElementAsync(page,
+                "() => document.querySelector('button[aria-label=\"Отправить сообщение\"]')", 10_000);
+            if (sendButton == null)
+            {
+                await FailSendAsync(page, result, "Send button not found", phone);
+                return;
+            }
+            await sendButton.ClickAsync();
+
+            // Шаг 8: верификация — после отправки редактор очищается.
             for (int i = 0; i < 20; i++)
             {
                 await Task.Delay(500);
-
-                var inputEmpty = await page.EvaluateFunctionAsync<bool>(@"(sel) => {
-                    const el = document.querySelector(sel);
-                    if (!el) return false;
-                    const val = el.value !== undefined && el.value !== null ? el.value : el.textContent;
-                    return !val || val.trim() === '';
-                }", matchedSelector);
-
-                if (inputEmpty)
+                var editorEmpty = await page.EvaluateFunctionAsync<bool>(
+                    $"() => {{ const el = document.querySelector('{MessageEditorSelector}'); " +
+                    "return el != null && el.textContent.trim() === ''; }");
+                if (editorEmpty)
                 {
                     result.MessageSent = true;
-                    _logger.LogInformation("Message sent to user {UserId}", userId);
+                    _logger.LogInformation("Message sent, phone {Phone}", phone);
                     return;
                 }
             }
 
-            result.MessageSent = false;
-            result.MessageError = "Timeout waiting for message to send";
-            await page.ScreenshotAsync(Path.Combine(_options.ImgDir, $"send_fail_{userId}.png"));
-            _logger.LogWarning("Message send not confirmed for user {UserId}", userId);
+            await FailSendAsync(page, result, "Timeout waiting for message to send", phone);
         }
         catch (Exception ex)
         {
             result.MessageSent = false;
             result.MessageError = ex.Message;
-            _logger.LogWarning(ex, "SendMessageToContact failed for user {UserId}", userId);
-            try { await page.ScreenshotAsync(Path.Combine(_options.ImgDir, $"send_fail_{userId}.png")); }
-            catch { }
+            _logger.LogWarning(ex, "SendMessageToContact failed, phone {Phone}", phone);
+            await TrySaveScreenshotAsync(page, phone);
+        }
+    }
+
+    /// <summary>
+    /// Ждёт, пока JS-выражение вернёт DOM-элемент, и возвращает хэндл на него.
+    /// Возвращает null по таймауту.
+    /// </summary>
+    private static async Task<IElementHandle?> WaitForElementAsync(IPage page, string jsExpression, int timeoutMs)
+    {
+        try
+        {
+            var handle = await page.WaitForFunctionAsync(jsExpression,
+                new WaitForFunctionOptions { Timeout = timeoutMs });
+            return handle as IElementHandle;
+        }
+        catch (WaitTaskTimeoutException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>Фиксирует ошибку отправки в result и сохраняет дебаг-скриншот.</summary>
+    private async Task FailSendAsync(IPage page, FindContactResult result, string error, string phone)
+    {
+        result.MessageSent = false;
+        result.MessageError = error;
+        _logger.LogWarning("Send failed: {Error}, phone {Phone}", error, phone);
+        await TrySaveScreenshotAsync(page, phone);
+    }
+
+    private async Task TrySaveScreenshotAsync(IPage page, string phone)
+    {
+        try
+        {
+            var safe = phone.Replace("+", "").Replace(" ", "");
+            await page.ScreenshotAsync(Path.Combine(_options.ImgDir, $"send_fail_{safe}.png"));
+        }
+        catch
+        {
+            // Скриншот — best-effort, его отсутствие не должно ронять отправку.
         }
     }
 
